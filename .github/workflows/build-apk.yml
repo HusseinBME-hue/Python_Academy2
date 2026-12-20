@@ -1,0 +1,184 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      data_science:
+        description: "Bundle numpy / pandas / scikit-learn / matplotlib (adds ~100 MB to the APK)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # only used to attach the APK to a GitHub Release on v* tags
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Phone-friendly: if the project was uploaded as ONE .zip file (no folders), unpack it here.
+      - name: Unpack project zip (only if the repo has no package.json)
+        run: |
+          if [ ! -f package.json ]; then
+            zip=$(ls -1 ./*.zip 2>/dev/null | head -1 || true)
+            if [ -n "$zip" ]; then
+              echo "No package.json at the repo root; unpacking $zip"
+              rm -rf /tmp/unpacked && mkdir -p /tmp/unpacked
+              unzip -q -o "$zip" -d /tmp/unpacked
+              top=/tmp/unpacked
+              # zip that wraps everything in a single folder: use that folder's contents
+              if [ "$(ls -A "$top" | wc -l)" = 1 ] && [ -d "$top/$(ls -A "$top")" ]; then
+                top="$top/$(ls -A "$top")"
+              fi
+              cp -a "$top"/. .
+            fi
+          fi
+
+      - name: Check project files are in the repo root
+        run: |
+          missing=""
+          for f in package.json build.py capacitor.config.json src/js/app.js src/icons/icon-512.png \
+                   src/icons/icon-maskable-512.png scripts/fetch_offline_assets.py scripts/pyodide_packages.py; do
+            [ -e "$f" ] || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=Project files missing from the repo root::Not found:$missing"
+            echo "Top level of the repo right now:"; ls -A
+            echo "Possible project folders:"; find . -maxdepth 3 -name capacitor.config.json -not -path './node_modules/*' || true
+            exit 1
+          fi
+          [ -f package-lock.json ] || echo "::warning::package-lock.json is missing, so npm install will be used (versions may differ). Upload it for repeatable builds."
+
+      # Capacitor 9 needs Node 24+ and a recent JDK.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Cache offline Python runtime (vendor/)
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('scripts/fetch_offline_assets.py', 'scripts/pyodide_packages.py') }}-${{ inputs.data_science || 'false' }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package*.json') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+          pip install --quiet pillow
+
+      - name: Download offline assets (Pyodide, Ace, Tailwind, Lucide)
+        run: |
+          python3 scripts/fetch_offline_assets.py ${{ inputs.data_science && '--data-science' || '' }}
+          python3 scripts/fetch_offline_assets.py --verify
+
+      - name: Build web bundle (dist/)
+        run: |
+          python3 build.py --offline
+          test -f dist/index.html
+          test -f dist/vendor/pyodide/pyodide.js
+          test -f dist/vendor/pyodide/pyodide.asm.wasm
+
+      - name: Create Android project and sync web assets
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Set app version and launcher icon
+        run: |
+          VERSION=$(python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          app = Path("android/app")
+
+          # ---- version: tag name on releases (v1.2.0 -> 1.2.0), else package.json; code = run number
+          version = json.load(open("package.json"))["version"]
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          code = os.environ.get("GITHUB_RUN_NUMBER", "1")
+          gradle = app / "build.gradle"
+          text = gradle.read_text()
+          text, n1 = re.subn(r"versionCode\s+\d+", f"versionCode {code}", text)
+          text, n2 = re.subn(r'versionName\s+"[^"]*"', f'versionName "{version}"', text)
+          if not (n1 and n2):
+              sys.exit("Could not patch versionCode/versionName in android/app/build.gradle")
+          gradle.write_text(text)
+
+          # ---- launcher icons from src/icons (legacy, round and adaptive foreground)
+          any_icon = Image.open("src/icons/icon-512.png").convert("RGBA")
+          mask_icon = Image.open("src/icons/icon-maskable-512.png").convert("RGBA")
+          for density, size in {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}.items():
+              out = app / "src/main/res" / f"mipmap-{density}"
+              any_icon.resize((size, size), Image.LANCZOS).save(out / "ic_launcher.png")
+              round_icon = mask_icon.resize((size, size), Image.LANCZOS)
+              circle = Image.new("L", (size * 4, size * 4), 0)
+              ImageDraw.Draw(circle).ellipse([0, 0, size * 4 - 1, size * 4 - 1], fill=255)
+              round_icon.putalpha(circle.resize((size, size), Image.LANCZOS))
+              round_icon.save(out / "ic_launcher_round.png")
+              fg = size * 108 // 48
+              mask_icon.resize((fg, fg), Image.LANCZOS).save(out / "ic_launcher_foreground.png")
+          (app / "src/main/res/values/ic_launcher_background.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+              '    <color name="ic_launcher_background">#0B1120</color>\n</resources>\n'
+          )
+          print(version)
+          PY
+          )
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "apk/PythonAcademy-${APP_VERSION}-debug.apk"
+          ls -lh apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PythonAcademy-apk
+          path: apk/*.apk
+          retention-days: 30
+
+      # Tag a version (git tag v1.1.0 && git push --tags) to get a direct-download APK on the Releases page.
+      - name: Attach APK to GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "Python Academy $TAG" --generate-notes
+          gh release upload "$TAG" apk/*.apk --clobber
+          
